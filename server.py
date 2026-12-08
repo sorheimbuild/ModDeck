@@ -33,7 +33,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 APP_NAME = "ModDeck"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 BASE_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 WEB_DIR = RESOURCE_DIR / "web"
@@ -507,6 +507,25 @@ def analyze_jar(path: Path) -> dict:
     return info
 
 
+def jar_info(path: Path) -> dict:
+    """analyze_jar with a small mtime/size cache shared by scanning and icons."""
+    try:
+        st = path.stat()
+    except OSError:
+        return analyze_jar(path)
+    key = (str(path), st.st_mtime_ns, st.st_size)
+    with _JAR_LOCK:
+        cached = _JAR_CACHE.get(key)
+    if cached is not None:
+        return dict(cached)
+    info = analyze_jar(path)
+    with _JAR_LOCK:
+        if len(_JAR_CACHE) > 2000:
+            _JAR_CACHE.clear()
+        _JAR_CACHE[key] = dict(info)
+    return info
+
+
 # -------------------------------------------------------------------- analysis
 
 KNOWN_CONFLICTS = [
@@ -799,7 +818,14 @@ def _parse_version_id(version_id: str) -> tuple[str, str | None, str | None]:
     if low.startswith("quilt-loader-") and len(parts) >= 4:
         return "quilt", parts[2], "-".join(parts[3:])
     if low.startswith("neoforge-"):
-        return "neoforge", "-".join(parts[1:]), None
+        # NeoForge encodes Minecraft in its own version: 21.1.x -> 1.21.1, 20.4.x -> 1.20.4
+        loader_version = "-".join(parts[1:])
+        m = re.match(r"^(\d+)\.(\d+)", loader_version)
+        mc = None
+        if m:
+            major, minor = int(m.group(1)), int(m.group(2))
+            mc = f"1.{major}" + (f".{minor}" if minor else "")
+        return "neoforge", loader_version, mc
     if low.startswith("forge-") and len(parts) >= 3:
         return "forge", "-".join(parts[2:]), parts[1]
     m = re.match(r"^(\d+\.\d+(?:\.\d+)?)(?:-|$)", vid)
@@ -1006,14 +1032,11 @@ def scan_instance(inst: dict) -> dict:
 
     def work(item):
         p, enabled = item
-        st = p.stat()
-        key = (str(p), st.st_mtime_ns, st.st_size)
-        with _JAR_LOCK:
-            cached = _JAR_CACHE.get(key)
-        info = dict(cached) if cached else analyze_jar(p)
-        if not cached:
-            with _JAR_LOCK:
-                _JAR_CACHE[key] = dict(info)
+        try:
+            st = p.stat()
+        except OSError:
+            return None
+        info = jar_info(p)
         info.update({
             "file": p.name,
             "path": str(p),
@@ -1027,7 +1050,7 @@ def scan_instance(inst: dict) -> dict:
 
     if entries:
         with ThreadPoolExecutor(max_workers=8) as pool:
-            mods = list(pool.map(work, entries))
+            mods = [m for m in pool.map(work, entries) if m]
     else:
         mods = []
 
@@ -1237,6 +1260,13 @@ def api_installed(q):
         digest = digests.get(p)
         version = resolved.get(digest) if digest else None
         record = (INSTALLED.get("files") or {}).get(f"{inst['id']}/{p.name}") or {}
+        if not record and p.name.lower().endswith(".jar.disabled"):
+            record = (INSTALLED.get("files") or {}).get(f"{inst['id']}/{p.name[:-len('.disabled')]}") or {}
+        # A record only describes the exact file ModDeck installed. If the jar
+        # was replaced by hand, fall back to Modrinth's hash lookup instead of
+        # labelling someone else's file with the old project.
+        if record and digest and record.get("sha1") and str(record["sha1"]).lower() != digest.lower():
+            record = {}
         source = "modrinth" if version else (record.get("source") or "")
         project_id = str(version.get("project_id")) if version else str(record.get("projectId") or "")
         if not source or not project_id:
@@ -1248,7 +1278,7 @@ def api_installed(q):
             "versionId": str(version.get("id")) if version else (str(record["versionId"]) if record.get("versionId") else None),
             "versionNumber": version.get("version_number") if version else record.get("versionNumber"),
             "file": p.name,
-            "enabled": bool(enabled),
+            "enabled": bool(enabled) and not p.name.lower().endswith(".jar.disabled"),
         }
         existing = projects.get(key)
         if not existing or (candidate["enabled"] and not existing["enabled"]):
@@ -1262,6 +1292,38 @@ def _safe_child(folder: Path, filename: str) -> Path:
     if target.parent != folder:
         raise ApiError(400, "Invalid file name")
     return target
+
+
+def _unique_dest(folder: Path, name: str) -> Path:
+    """Pick a free filename so a second file with the same name is never lost."""
+    dest = folder / name
+    if not dest.exists():
+        return dest
+    stem, suffix = Path(name).stem, Path(name).suffix
+    for n in range(2, 1000):
+        candidate = folder / f"{stem}-{n}{suffix}"
+        if not candidate.exists():
+            return candidate
+    return folder / f"{stem}-{secrets.token_hex(4)}{suffix}"
+
+
+def _rename_install_record(inst: dict, old_name: str, new_name: str) -> None:
+    """Keep ModDeck's install record attached when a jar is disabled/enabled."""
+    if old_name == new_name:
+        return
+    files = INSTALLED.setdefault("files", {})
+    record = files.pop(f"{inst['id']}/{old_name}", None)
+    if record is not None:
+        files[f"{inst['id']}/{new_name}"] = record
+        save_installed()
+        cache_clear("installed:")
+
+
+def _drop_install_record(inst: dict, name: str) -> None:
+    files = INSTALLED.setdefault("files", {})
+    if files.pop(f"{inst['id']}/{name}", None) is not None:
+        save_installed()
+        cache_clear("installed:")
 
 
 def api_mods_action(payload):
@@ -1292,10 +1354,9 @@ def api_mods_action(payload):
                     results.append({"file": src.name, "ok": True, "note": "already disabled"})
                     continue
                 disabled_dir.mkdir(exist_ok=True)
-                dest = disabled_dir / src.name
-                if dest.exists():
-                    dest = disabled_dir / (src.stem + f"-{int(time.time())}" + src.suffix)
+                dest = _unique_dest(disabled_dir, src.name)
                 shutil.move(str(src), str(dest))
+                _rename_install_record(inst, src.name, dest.name)
                 results.append({"file": src.name, "ok": True})
             elif action == "enable":
                 dest_name = src.name
@@ -1306,14 +1367,14 @@ def api_mods_action(payload):
                     results.append({"file": src.name, "ok": False, "error": "A file with that name is already enabled"})
                     continue
                 shutil.move(str(src), str(dest))
+                _rename_install_record(inst, src.name, dest.name)
                 results.append({"file": dest.name, "ok": True})
             elif action == "delete":
                 trash = DATA_DIR / "trash" / time.strftime("%Y%m%d-%H%M%S") / Path(inst["path"]).name
                 trash.mkdir(parents=True, exist_ok=True)
-                dest = trash / src.name
-                if dest.exists():
-                    dest = trash / (src.stem + f"-{int(time.time())}" + src.suffix)
+                dest = _unique_dest(trash, src.name)
                 shutil.move(str(src), str(dest))
+                _drop_install_record(inst, src.name)
                 results.append({"file": src.name, "ok": True, "trash": str(dest)})
             else:
                 raise ApiError(400, f"Unknown action '{action}'")
@@ -1323,6 +1384,9 @@ def api_mods_action(payload):
             results.append({"file": raw, "ok": False, "error": str(e)})
 
     return {"results": results}
+
+
+_ICON_CACHE: dict[tuple, tuple | None] = {}
 
 
 def api_icon(q):
@@ -1341,19 +1405,35 @@ def api_icon(q):
         if not jar.is_file():
             continue
         try:
-            info = analyze_jar(jar)
+            st = jar.stat()
+        except OSError:
+            continue
+        cache_key = (str(jar), st.st_mtime_ns, st.st_size)
+        if cache_key in _ICON_CACHE:
+            cached = _ICON_CACHE[cache_key]
+            if cached is None:
+                continue
+            return {"__raw__": cached[0], "contentType": cached[1]}
+        try:
+            info = jar_info(jar)
             icon_path = info.get("iconPath")
             if not icon_path:
+                _ICON_CACHE[cache_key] = None
                 continue
             icon_path = str(icon_path).lstrip("/")
             with zipfile.ZipFile(jar) as z:
                 if icon_path not in z.namelist():
+                    _ICON_CACHE[cache_key] = None
                     continue
                 data = z.read(icon_path)
             ext = Path(icon_path).suffix.lower()
             ctype = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif"}.get(ext, "image/png")
+            if len(_ICON_CACHE) > 1000:
+                _ICON_CACHE.clear()
+            _ICON_CACHE[cache_key] = (data, ctype)
             return {"__raw__": data, "contentType": ctype}
         except Exception:
+            _ICON_CACHE[cache_key] = None
             continue
     raise ApiError(404, "No icon")
 
@@ -2239,7 +2319,7 @@ def api_project(q):
     license_info = project.get("license") or {}
     return {
         "source": "modrinth",
-        "id": project_id,
+        "id": project.get("id") or project_id,
         "title": project.get("title"),
         "description": project.get("description"),
         "body": (project.get("body") or "")[:60000],
@@ -2265,9 +2345,7 @@ def api_project(q):
 def trash_move(path: Path, inst: dict) -> Path | None:
     trash = DATA_DIR / "trash" / time.strftime("%Y%m%d-%H%M%S") / Path(inst["path"]).name
     trash.mkdir(parents=True, exist_ok=True)
-    dest = trash / path.name
-    if dest.exists():
-        dest = trash / (path.stem + f"-{int(time.time())}" + path.suffix)
+    dest = _unique_dest(trash, path.name)
     shutil.move(str(path), str(dest))
     return dest
 
@@ -2278,25 +2356,81 @@ def _download(url: str, filename: str, mods_dir: Path, inst: dict, expect_sha1: 
         filename += ".jar"
     mods_dir.mkdir(parents=True, exist_ok=True)
     tmp = mods_dir / (filename + ".part")
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=120) as resp, open(tmp, "wb") as f:
-        shutil.copyfileobj(resp, f)
     try:
+        req = urllib.request.Request(url, headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=120) as resp, open(tmp, "wb") as f:
+            shutil.copyfileobj(resp, f)
         actual = sha1_file(tmp)
         if expect_sha1 and actual.lower() != expect_sha1.lower():
-            tmp.unlink(missing_ok=True)
             raise ApiError(502, "Downloaded file failed its SHA-1 check - try again or pick another version.")
         target = mods_dir / filename
         if target.exists():
             if sha1_file(target) == actual:
                 tmp.unlink(missing_ok=True)
-                return {"file": filename, "skipped": True}
+                return {"file": filename, "sha1": actual, "size": target.stat().st_size, "skipped": True}
             trash_move(target, inst)
         os.replace(tmp, target)
         return {"file": filename, "sha1": actual, "size": target.stat().st_size}
     except Exception:
         tmp.unlink(missing_ok=True)
         raise
+
+
+def _installed_copies(inst: dict, source: str, project_id) -> list[tuple[str, Path]]:
+    """Files on disk that ModDeck's records say belong to this project."""
+    if not project_id:
+        return []
+    prefix = f"{inst['id']}/"
+    mods_dir = Path(inst["modsPath"])
+    disabled_dir = mods_dir.parent / "mods.disabled"
+    out: list[tuple[str, Path]] = []
+    for key, record in list((INSTALLED.get("files") or {}).items()):
+        if not key.startswith(prefix):
+            continue
+        if str(record.get("source") or "") != str(source):
+            continue
+        if str(record.get("projectId") or "") != str(project_id):
+            continue
+        name = key[len(prefix):]
+        path = mods_dir / name
+        if not path.is_file():
+            path = disabled_dir / name
+        if not path.is_file() and not name.lower().endswith(".disabled"):
+            path = disabled_dir / (name + ".disabled")
+        if path.is_file():
+            out.append((name, path))
+    return out
+
+
+def _project_already_installed(inst: dict, source: str, project_id) -> bool:
+    return bool(_installed_copies(inst, source, project_id))
+
+
+def _prune_enabled_copies(inst: dict, source: str, project_id, keep_name: str) -> list[str]:
+    """Move older *enabled* copies of the same project to the trash.
+
+    Installing a different build normally gives the jar a new filename, so without
+    this the old build would stay in mods/ and the game would see two versions of
+    the same mod. Disabled copies are left alone on purpose.
+    """
+    mods_dir = Path(inst["modsPath"])
+    removed: list[str] = []
+    for name, path in _installed_copies(inst, source, project_id):
+        if name == keep_name or path.parent != mods_dir:
+            continue
+        if name.lower().endswith(".jar.disabled"):
+            continue
+        try:
+            trash_move(path, inst)
+            INSTALLED.get("files", {}).pop(f"{inst['id']}/{name}", None)
+            removed.append(name)
+        except Exception as e:
+            log(f"could not move old copy {name} to trash: {e}")
+    if removed:
+        save_installed()
+        cache_clear("installed:")
+        log(f"replaced old copies of {source}:{project_id} -> {', '.join(removed)}")
+    return removed
 
 
 def _record_install(inst: dict, filename: str, sha1: str | None, source: str, project_id, version_id, version_number):
@@ -2316,7 +2450,7 @@ def _record_install(inst: dict, filename: str, sha1: str | None, source: str, pr
 def install_modrinth(inst: dict, project_id: str, version_id: str | None, install_deps: bool,
                      depth: int = 0, installed_projects: set | None = None) -> dict:
     if depth > 4:
-        return {"installed": [], "errors": ["Dependency chain too deep"]}
+        return {"installed": [], "errors": ["Dependency chain too deep"], "dependencies": [], "replaced": []}
     installed_projects = installed_projects if installed_projects is not None else set()
     loader = inst.get("loader")
     mc_version = inst.get("mcVersion")
@@ -2335,11 +2469,15 @@ def install_modrinth(inst: dict, project_id: str, version_id: str | None, instal
     if not primary or not primary.get("url"):
         raise ApiError(404, "This version has no downloadable file.")
 
+    canonical_id = str(version.get("project_id") or project_id)
     result = _download(primary["url"], primary.get("filename"), Path(inst["modsPath"]), inst,
                        (primary.get("hashes") or {}).get("sha1"))
-    _record_install(inst, result["file"], result.get("sha1"), "modrinth", project_id, version.get("id"), version.get("version_number"))
+    replaced = _prune_enabled_copies(inst, "modrinth", canonical_id, result["file"])
+    _record_install(inst, result["file"], result.get("sha1"), "modrinth", canonical_id,
+                    version.get("id"), version.get("version_number"))
     out = {"installed": [{"file": result["file"], "version": version.get("version_number"), "skipped": result.get("skipped", False)}],
-           "errors": [], "dependencies": []}
+           "errors": [], "dependencies": [], "replaced": replaced}
+    installed_projects.add(canonical_id)
     installed_projects.add(str(project_id))
 
     if install_deps:
@@ -2349,10 +2487,18 @@ def install_modrinth(inst: dict, project_id: str, version_id: str | None, instal
             dep_project = dep.get("project_id")
             if not dep_project or str(dep_project) in installed_projects:
                 continue
+            # A second copy of an already-installed dependency is worse than an
+            # outdated one: the game refuses to load both, and the user can update
+            # the dependency from the Updates tab.
+            if _project_already_installed(inst, "modrinth", str(dep_project)):
+                installed_projects.add(str(dep_project))
+                out["dependencies"].append(str(dep_project))
+                continue
             try:
                 sub = install_modrinth(inst, str(dep_project), dep.get("version_id"), True, depth + 1, installed_projects)
                 out["installed"] += sub["installed"]
                 out["errors"] += sub["errors"]
+                out["replaced"] += sub.get("replaced") or []
                 out["dependencies"].append(str(dep_project))
             except ApiError as e:
                 out["errors"].append(f"Dependency {dep_project}: {e.message}")
@@ -2361,11 +2507,68 @@ def install_modrinth(inst: dict, project_id: str, version_id: str | None, instal
     return out
 
 
+def _cf_install_file(inst: dict, project_id: str, file_data: dict) -> dict | None:
+    """Download one CurseForge file and remember it. Returns None when the author
+    disabled third-party downloads."""
+    url = file_data.get("downloadUrl")
+    if not url:
+        return None
+    version_id = str(file_data.get("id") or "")
+    result = _download(url, file_data.get("fileName"), Path(inst["modsPath"]), inst,
+                       next((h.get("value") for h in (file_data.get("hashes") or []) if h.get("algo") == 1), None))
+    replaced = _prune_enabled_copies(inst, "curseforge", str(project_id), result["file"])
+    _record_install(inst, result["file"], result.get("sha1"), "curseforge", str(project_id), version_id,
+                    file_data.get("displayName"))
+    return {"file": result["file"], "version": file_data.get("displayName"), "replaced": replaced}
+
+
+def _cf_install_deps(inst: dict, file_data: dict, out: dict, depth: int, seen: set[str]) -> None:
+    if depth >= 4:
+        return
+    for dep in file_data.get("dependencies") or []:
+        # relationType 3 is a required dependency in the CurseForge API.
+        if dep.get("relationType") != 3:
+            continue
+        dep_id = str(dep.get("modId") or "")
+        if not dep_id or dep_id in seen:
+            continue
+        seen.add(dep_id)
+        if _project_already_installed(inst, "curseforge", dep_id):
+            out["dependencies"].append(dep_id)
+            continue
+        try:
+            dep_file = cf_latest_file(dep_id, inst.get("mcVersion"), inst.get("loader"))
+            entry = _cf_install_file(inst, dep_id, dep_file)
+            if entry is None:
+                out["errors"].append(f"Dependency {dep_id}: the author disabled third-party downloads")
+                continue
+            out["installed"].append({"file": entry["file"], "version": entry["version"]})
+            out["replaced"] += entry["replaced"]
+            out["dependencies"].append(dep_id)
+            _cf_install_deps(inst, dep_file, out, depth + 1, seen)
+        except ApiError as e:
+            out["errors"].append(f"Dependency {dep_id}: {e.message}")
+        except Exception as e:
+            out["errors"].append(f"Dependency {dep_id}: {e}")
+
+
+_INSTALL_LOCK = threading.Lock()
+
+
 def api_install(payload):
+    # Two clicks (or an update-all racing a manual install) must not write the
+    # same .part file or interleave install records.
+    with _INSTALL_LOCK:
+        return _install_locked(payload)
+
+
+def _install_locked(payload):
     inst = get_instance(payload.get("instance", ""))
     if not inst:
         raise ApiError(404, "Unknown instance")
     source = (payload.get("source") or "modrinth").lower()
+    if source not in ("modrinth", "curseforge"):
+        raise ApiError(400, f"Unknown source '{source}'")
     project_id = str(payload.get("projectId") or "")
     version_id = payload.get("versionId")
     install_deps = bool(payload.get("installDeps", True))
@@ -2378,17 +2581,17 @@ def api_install(payload):
             # No version picked: install the newest stable file that matches the instance.
             file_data = cf_latest_file(project_id, inst.get("mcVersion"), inst.get("loader"))
             version_id = str(file_data.get("id") or "")
-        url = file_data.get("downloadUrl")
-        if not url:
+        entry = _cf_install_file(inst, project_id, file_data)
+        if entry is None:
             mod = http_json(f"{CURSEFORGE}/mods/{project_id}", headers=cf_headers()) or {}
             website = ((mod.get("data") or {}).get("links") or {}).get("websiteUrl")
             return {"needsManual": True, "website": website or f"https://www.curseforge.com/minecraft/mc-mods/{project_id}",
                     "message": "The author disabled third-party downloads. Open the CurseForge page and download it manually."}
-        result = _download(url, file_data.get("fileName"), Path(inst["modsPath"]), inst,
-                           next((h.get("value") for h in (file_data.get("hashes") or []) if h.get("algo") == 1), None))
-        _record_install(inst, result["file"], result.get("sha1"), "curseforge", project_id, version_id,
-                        file_data.get("displayName"))
-        return {"installed": [{"file": result["file"], "version": file_data.get("displayName")}], "errors": []}
+        out = {"installed": [{"file": entry["file"], "version": entry["version"]}],
+               "errors": [], "dependencies": [], "replaced": entry["replaced"]}
+        if install_deps:
+            _cf_install_deps(inst, file_data, out, 0, {project_id})
+        return out
 
     result = install_modrinth(inst, project_id, version_id, install_deps)
     if install_deps and result.get("installed") and inst.get("loader") == "fabric":
@@ -2405,7 +2608,8 @@ def api_install(payload):
             if need_api and not has_api:
                 extra = install_modrinth(inst, "fabric-api", None, False)
                 result["installed"] += extra["installed"]
-                result["dependencies"].append("fabric-api")
+                result.setdefault("dependencies", []).append("fabric-api")
+                result.setdefault("replaced", []).extend(extra.get("replaced") or [])
         except Exception as e:
             result.setdefault("errors", []).append(f"Fabric API auto-install: {e}")
     return result
@@ -2421,19 +2625,18 @@ def api_updates(q):
         return {"rows": [], "checked": 0}
 
     rows = []
-    hashes: dict[str, Path] = {}
+    jar_hashes: list[tuple[Path, str]] = []
     for jar in jars:
         try:
             digest = sha1_file(jar)
         except Exception:
             continue
-        hashes[digest] = jar
-    hash_list = list(hashes.keys())
+        jar_hashes.append((jar, digest))
+    hash_list = sorted({digest for _, digest in jar_hashes})
 
     resolved: dict[str, dict] = {}
     for start in range(0, len(hash_list), 100):
         chunk = hash_list[start:start + 100]
-        cache_key = "hashlookup:" + ",".join(sorted(chunk))[:2000]
         try:
             data = http_json(f"{MODRINTH}/version_files", "POST",
                              {"hashes": chunk, "algorithm": "sha1"}) or {}
@@ -2454,9 +2657,11 @@ def api_updates(q):
         except ApiError as e:
             log(f"project batch failed: {e.message}")
 
-    for digest, jar in hashes.items():
+    for jar, digest in jar_hashes:
         version = resolved.get(digest)
         record = (INSTALLED.get("files") or {}).get(f"{inst['id']}/{jar.name}") or {}
+        if record and record.get("sha1") and str(record["sha1"]).lower() != digest.lower():
+            record = {}
         project_id = str(version.get("project_id")) if version else record.get("projectId")
         entry = {
             "file": jar.name,
@@ -2479,7 +2684,7 @@ def api_updates(q):
     groups: dict[str, list[dict]] = {}
     for row in rows:
         if row.get("projectId"):
-            groups.setdefault(str(row["projectId"]), []).append(row)
+            groups.setdefault(f"{row.get('source')}:{row['projectId']}", []).append(row)
     for group in groups.values():
         if len(group) < 2:
             continue
@@ -2489,9 +2694,16 @@ def api_updates(q):
             row["status"] = "duplicate"
             row["duplicateOf"] = keep["file"]
 
-    # CurseForge installed files can't be hashed on Modrinth; report them as external.
     for row in rows:
-        if not row["projectId"] or row["status"] == "duplicate":
+        if row["status"] == "duplicate":
+            continue
+        version = resolved.get(row["sha1"])
+        # CurseForge jars can't be identified on Modrinth (and their numeric project
+        # ids would 404 there), so don't even try: show them as external builds.
+        if row["source"] == "curseforge":
+            row["status"] = "external"
+            continue
+        if not row["projectId"]:
             continue
         try:
             versions = mr_versions(row["projectId"], inst.get("loader"), inst.get("mcVersion"))
@@ -2506,7 +2718,7 @@ def api_updates(q):
         # just because the installed build happens to be a beta.
         releases = [v for v in versions if v.get("version_type") == "release"]
         candidate = releases[0] if releases else versions[0]
-        current_published = str(version.get("date_published") or "") if version else ""
+        current_published = str((version or {}).get("date_published") or "")
         row["latest"] = {
             "id": candidate.get("id"),
             "versionNumber": candidate.get("version_number"),
@@ -2521,7 +2733,7 @@ def api_updates(q):
         else:
             row["status"] = "update"
 
-    order = {"update": 0, "duplicate": 1, "no-compatible": 2, "error": 3, "unidentified": 4, "current": 5}
+    order = {"update": 0, "duplicate": 1, "no-compatible": 2, "error": 3, "external": 4, "unidentified": 5, "current": 6}
     rows.sort(key=lambda r: (order.get(r["status"], 9), (r.get("title") or r["file"]).lower()))
     return {"rows": rows, "checked": len(rows)}
 
@@ -2540,7 +2752,13 @@ def api_tags(_q):
 
 def api_settings(payload):
     if "curseforgeKey" in payload:
-        SETTINGS["curseforgeKey"] = str(payload.get("curseforgeKey") or "").strip()
+        key = str(payload.get("curseforgeKey") or "").strip()
+        if key != (SETTINGS.get("curseforgeKey") or "").strip():
+            SETTINGS["curseforgeKey"] = key
+            # Results fetched with the old key (or with no key at all) must not
+            # keep hiding CurseForge from Describe/Discover after a key change.
+            for prefix in ("cfsearch:", "cfdesc:", "describe:"):
+                cache_clear(prefix)
     if "lastInstance" in payload:
         SETTINGS["lastInstance"] = str(payload.get("lastInstance") or "")
     if "askDeleteOnDisable" in payload:
@@ -2575,12 +2793,17 @@ def api_instance_add(payload):
         p = p.parent
     if not p.is_dir():
         raise ApiError(400, f"Folder not found: {p}")
+    wanted = str(p.resolve()).lower()
+    for existing in detect_instances():
+        if str(Path(existing["path"]).resolve()).lower() == wanted:
+            raise ApiError(400, f"That folder is already listed as '{existing['name']}'")
     customs = SETTINGS.setdefault("customInstances", [])
-    if any(str(Path(c.get("path", "")).resolve()).lower() == str(p.resolve()).lower() for c in customs):
+    if any(str(Path(c.get("path", "")).resolve()).lower() == wanted for c in customs):
         raise ApiError(400, "That folder is already in the list")
-    customs.append({"path": str(p), "name": payload.get("name") or p.name})
+    resolved = p.resolve()
+    customs.append({"path": str(resolved), "name": payload.get("name") or p.name})
     save_settings()
-    inst = build_instance(payload.get("name") or p.name, p, "custom")
+    inst = build_instance(payload.get("name") or p.name, resolved, "custom")
     return {"ok": True, "instance": inst, "instances": detect_instances()}
 
 
@@ -2621,6 +2844,15 @@ def api_browse(_payload):
 
 
 def api_open(payload):
+    if payload.get("url"):
+        url = str(payload.get("url") or "")
+        if not re.match(r"^https?://", url, re.I):
+            raise ApiError(400, "Only http(s) links can be opened")
+        try:
+            webbrowser.open(url)
+            return {"ok": True}
+        except Exception as e:
+            raise ApiError(500, str(e))
     inst = get_instance(payload.get("instance", "")) if payload.get("instance") else None
     what = payload.get("what") or "mods"
     target = None
@@ -2635,10 +2867,7 @@ def api_open(payload):
     if not target or not target.exists():
         raise ApiError(404, "Folder not found")
     try:
-        if payload.get("url"):
-            webbrowser.open(str(payload["url"]))
-        else:
-            os.startfile(str(target))  # type: ignore[attr-defined]
+        os.startfile(str(target))  # type: ignore[attr-defined]
         return {"ok": True}
     except Exception as e:
         raise ApiError(500, str(e))

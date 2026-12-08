@@ -98,6 +98,9 @@ standard library.
   to the previous page. ModDeck also remembers your scroll position, so going back to search results
   drops you exactly where you were.
 - Installs the file, verifies its **SHA-1**, and can pull required dependencies automatically.
+- Installing a different build **replaces the old jar**: the previous copy moves to the trash instead
+  of sitting next to the new one. Required dependencies that are already installed are not
+  downloaded twice.
 - If a Fabric mod needs `fabric-*` API modules, **Fabric API is installed automatically**.
 - If a CurseForge author disabled third-party downloads, ModDeck tells you and links to the page.
 

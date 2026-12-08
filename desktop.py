@@ -97,10 +97,13 @@ def main() -> int:
         # Missing WebView2 runtime or a pywebview backend problem: keep the app
         # usable by falling back to the Edge app window.
         server.log(f"pywebview failed ({exc}); falling back to the Edge app window")
-        server.open_window(url)
+        proc = server.open_window(url)
         try:
-            while True:
-                time.sleep(1)
+            if proc is not None:
+                proc.wait()
+            else:
+                while True:
+                    time.sleep(1)
         except KeyboardInterrupt:
             pass
     finally:

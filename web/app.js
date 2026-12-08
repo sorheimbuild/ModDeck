@@ -50,10 +50,10 @@ const state = {
   sort: 'name',
   issuesOpen: true,
   tags: null,
-  discover: { q: '', source: 'modrinth', sort: 'downloads', hits: [], total: 0, offset: 0, loading: false, loaded: false, error: null },
+  discover: { q: '', source: 'modrinth', sort: 'downloads', hits: [], total: 0, offset: 0, loading: false, loaded: false, error: null, seq: 0 },
   describe: {
     q: '', source: 'all', hits: [], total: 0, intents: [], tokens: [],
-    sources: null, curseforgeEnabled: false, loading: false, loaded: false, error: null,
+    sources: null, curseforgeEnabled: false, loading: false, loaded: false, error: null, seq: 0,
   },
   projectStack: [],
   installed: { map: {}, byVersion: {}, loadedFor: null, loading: false },
@@ -85,6 +85,15 @@ async function api(path, opts = {}) {
     throw err;
   }
   return res.json();
+}
+
+// Non-mod links belong in the real browser, even when ModDeck runs in WebView2.
+function openExternal(url) {
+  const href = String(url || '').trim();
+  if (!/^https?:\/\//i.test(href)) return;
+  api('open', { method: 'POST', body: { url: href } }).catch(() => {
+    try { window.open(href, '_blank', 'noopener'); } catch { /* ignore */ }
+  });
 }
 
 const projectKey = (source, id) => `${source}:${id}`;
@@ -674,7 +683,7 @@ function renderDiscover() {
     renderDiscover._t = setTimeout(() => { d.offset = 0; d.loaded = false; searchDiscover(); }, 380);
   });
   $('#disc-sort').addEventListener('change', (e) => { d.sort = e.target.value; d.offset = 0; d.loaded = false; searchDiscover(); });
-  if (!d.loaded) searchDiscover();
+  if (!d.loaded && !d.loading) searchDiscover();
   else { paintDiscoverResults(); paintDiscoverNote(); }
 }
 
@@ -696,10 +705,11 @@ function paintDiscoverNote() {
 
 async function searchDiscover(append = false) {
   const d = state.discover;
-  if (d.loading) return;
+  if (append && d.loading) return;
+  const seq = ++d.seq;
   d.loading = true;
   d.error = null;
-  if (!append) d.hits = [];
+  if (!append) { d.hits = []; d.offset = 0; }
   paintDiscoverResults();
 
   const params = new URLSearchParams({
@@ -714,14 +724,17 @@ async function searchDiscover(append = false) {
   }
   try {
     const data = await api('search?' + params.toString());
+    if (seq !== d.seq) return;
     d.hits = append ? d.hits.concat(data.hits) : data.hits;
     d.total = data.total || d.hits.length;
     d.offset = d.hits.length;
     d.loaded = true;
   } catch (e) {
+    if (seq !== d.seq) return;
     d.error = e.message;
     d.loaded = true;
   } finally {
+    if (seq !== d.seq) return;
     d.loading = false;
     paintDiscoverResults();
     paintDiscoverNote();
@@ -737,7 +750,8 @@ function paintDiscoverResults() {
     return;
   }
   if (d.error) {
-    host.innerHTML = `<div class="empty">${ICON.warn}<h3>Search failed</h3><p>${esc(d.error)}</p></div>`;
+    host.innerHTML = `<div class="empty">${ICON.warn}<h3>Search failed</h3><p>${esc(d.error)}</p>
+      <div style="margin-top:14px"><button class="btn primary" data-act="disc-retry">Try again</button></div></div>`;
     return;
   }
   if (!d.hits.length) {
@@ -877,7 +891,8 @@ function paintDescribeResults() {
     return;
   }
   if (d.error) {
-    host.innerHTML = `<div class="empty">${ICON.warn}<h3>Describe search failed</h3><p>${esc(d.error)}</p></div>`;
+    host.innerHTML = `<div class="empty">${ICON.warn}<h3>Describe search failed</h3><p>${esc(d.error)}</p>
+      <div style="margin-top:14px"><button class="btn primary" data-act="desc-retry">Try again</button></div></div>`;
     return;
   }
   if (!d.loaded) {
@@ -913,10 +928,10 @@ function paintDescribeResults() {
 
 async function searchDescribe() {
   const d = state.describe;
-  if (d.loading) return;
   const text = d.q.trim();
   if (!text) { toast('Describe what you need first', 'warn'); return; }
 
+  const seq = ++d.seq;
   setHash('describe/' + encodeURIComponent(text));
   d.loading = true;
   d.error = null;
@@ -930,6 +945,7 @@ async function searchDescribe() {
   }
   try {
     const data = await api('describe?' + params.toString());
+    if (seq !== d.seq) return;
     d.hits = data.hits || [];
     d.total = data.total || d.hits.length;
     d.intents = data.intents || [];
@@ -938,9 +954,11 @@ async function searchDescribe() {
     d.curseforgeEnabled = !!data.curseforgeEnabled;
     d.loaded = true;
   } catch (e) {
+    if (seq !== d.seq) return;
     d.error = e.message;
     d.loaded = true;
   } finally {
+    if (seq !== d.seq) return;
     d.loading = false;
     paintDescribeResults();
     paintDescribeNote();
@@ -952,11 +970,14 @@ async function searchDescribe() {
 async function finishInstall(res) {
   if (res.needsManual) {
     toast(res.message, 'warn', 8000);
-    if (res.website) window.open(res.website, '_blank');
+    if (res.website) openExternal(res.website);
   } else {
     const names = (res.installed || []).map((i) => i.file);
     if (names.length) {
       toast(`Installed ${names.slice(0, 3).join(', ')}${names.length > 3 ? ` +${names.length - 3} more` : ''}`);
+    }
+    if (res.replaced && res.replaced.length) {
+      toast(`Older copy moved to trash: ${res.replaced.join(', ')}`, 'warn', 6000);
     }
     if (res.errors && res.errors.length) toast(res.errors.join('; '), 'warn', 8000);
   }
@@ -985,6 +1006,9 @@ async function pickVersion(source, id, title) {
   }
   if (modalCloser !== ticket) return;
   const versions = project.versions || [];
+  const target = state.inst
+    ? `${state.inst.loader} ${state.inst.mcVersion}`
+    : 'this setup';
   const rows = versions.length ? versions.slice(0, 40).map((v) => {
     const current = installedVersion(source, v.id);
     return `
@@ -1008,7 +1032,7 @@ async function pickVersion(source, id, title) {
         ${v.downloadUrl === null ? 'disabled title="Author disabled third-party downloads"' : ''}>${current ? 'Reinstall' : 'Install'}</button>
     </div>`;
   }).join('') : `<div class="empty" style="padding:26px">${ICON.box}<h3>No compatible builds</h3>
-      <p>This project has no files for ${esc(state.inst.loader)} ${esc(state.inst.mcVersion)}. Change the target version from the header, or check the project page.</p></div>`;
+      <p>This project has no files for ${esc(target)}. Change the target version from the header, or check the project page.</p></div>`;
 
   openModal(`<div class="modal-head">
       <img class="card-icon" src="${esc(project.icon || '')}" alt="" onerror="this.style.opacity=.15">
@@ -1026,7 +1050,7 @@ async function pickVersion(source, id, title) {
       ${rows}
     </div>
     <div class="modal-foot">
-      ${project.website ? `<a class="btn ghost" href="${esc(project.website)}" target="_blank" rel="noreferrer">Open project page</a>` : ''}
+      ${project.website ? `<a class="btn ghost" href="${esc(project.website)}" target="_blank" rel="noreferrer" data-external="true">Open project page</a>` : ''}
       <button class="btn" data-act="close-modal">Close</button>
     </div>`, { wide: true });
 }
@@ -1052,7 +1076,7 @@ function handleHash() {
     state.tab = 'describe';
     state.describe.q = text;
     render();
-    if (text.trim() && !state.describe.loaded) searchDescribe();
+    if (text.trim() && !state.describe.loaded && !state.describe.loading) searchDescribe();
     return;
   }
   if (['mods', 'discover', 'describe', 'updates', 'settings'].includes(hash)) {
@@ -1234,7 +1258,7 @@ function renderProject() {
               title="Choose a version" aria-label="Choose a version">${ICON.chev}</button>
           </div>
           <button class="btn" data-act="proj-tab" data-tab="versions">Versions${versions.length ? ` (${versions.length})` : ''}</button>
-          ${website ? `<a class="btn ghost" href="${website}" target="_blank" rel="noreferrer">Open project page</a>` : ''}
+          ${website ? `<a class="btn ghost" href="${website}" target="_blank" rel="noreferrer" data-external="true">Open project page</a>` : ''}
         </div>
       </div>
     </div>
@@ -1263,7 +1287,7 @@ function renderProject() {
         ${sideLinks.length ? `<div class="side-panel">
           <h4>Links</h4>
           <div class="side-links">${sideLinks.map(([label, url]) => `
-            <a class="btn sm ghost" href="${url}" target="_blank" rel="noreferrer">${esc(label)}</a>`).join('')}
+            <a class="btn sm ghost" href="${url}" target="_blank" rel="noreferrer" data-external="true">${esc(label)}</a>`).join('')}
           </div>
         </div>` : ''}
       </aside>
@@ -1279,10 +1303,10 @@ function renderUpdates() {
     <div class="toolbar" style="justify-content:space-between">
       <div class="muted" style="font-size:12px">Identifies installed jars on Modrinth by their SHA-1 hash, then checks for newer builds that support your exact loader and Minecraft version.</div>
       <div class="row-gap">
-        <button class="btn" data-act="check-updates" ${state.updatesLoading ? 'disabled' : ''}>
+        <button class="btn" data-act="check-updates" ${state.updatesLoading || state.busy ? 'disabled' : ''}>
           ${state.updatesLoading ? '<span class="spinner"></span>' : ''} Check for updates
         </button>
-        <button class="btn primary" data-act="update-all" ${!state.updates || !state.updates.rows.some((r) => r.status === 'update') ? 'disabled' : ''}>
+        <button class="btn primary" data-act="update-all" ${state.busy || !state.updates || !state.updates.rows.some((r) => r.status === 'update') ? 'disabled' : ''}>
           Update all
         </button>
       </div>
@@ -1318,6 +1342,7 @@ function paintUpdates() {
   const label = {
     update: 'Update available', current: 'Up to date', 'no-compatible': 'No build for your version',
     unidentified: 'Not on Modrinth', error: 'Lookup failed', duplicate: 'Duplicate copy',
+    external: 'CurseForge build',
   };
   host.innerHTML = `<div class="rows">${rows.map((r) => `
     <div class="upd-row">
@@ -1330,6 +1355,7 @@ function paintUpdates() {
           ${r.status === 'update' && r.latest ? ` → <b style="color:var(--accent)">${esc(r.latest.versionNumber)}</b> (${esc(relDate(r.latest.published))})` : ''}
           ${r.status === 'no-compatible' ? ` · no ${esc(state.inst.loader)} ${esc(state.inst.mcVersion)} build yet` : ''}
           ${r.status === 'duplicate' ? ` · older copy of the same project as ${esc(r.duplicateOf || 'another jar')}` : ''}
+          ${r.status === 'external' ? ' · installed from CurseForge; update it from the project page' : ''}
           ${r.status === 'unidentified' ? ' · hash not found on Modrinth (may be a dev build or from CurseForge)' : ''}
         </div>
       </div>
@@ -1337,73 +1363,101 @@ function paintUpdates() {
         ${r.status === 'update' ? `<button class="btn sm primary" data-act="do-update"
             data-project="${esc(r.projectId)}" data-version="${esc(r.latest.id)}" data-file="${esc(r.file)}">Update</button>` : ''}
         ${r.status === 'duplicate' ? `<button class="btn sm" data-act="disable-file" data-file="${esc(r.file)}">Disable copy</button>` : ''}
+        ${r.status === 'external' && r.projectId ? `<button class="btn sm" data-act="open-project"
+            data-source="${esc(r.source)}" data-id="${esc(r.projectId)}" data-title="${esc(r.title || r.file)}">Open page</button>` : ''}
         ${r.status === 'no-compatible' || r.status === 'unidentified' ? `<button class="btn sm" data-act="find-name" data-q="${esc(r.title || r.file.replace(/\.jar$/, ''))}">Find</button>` : ''}
       </div>
     </div>`).join('')}</div>`;
 }
 
 async function checkUpdates() {
-  if (!state.inst) return;
+  if (!state.inst || state.updatesLoading || state.busy) return;
+  const iid = state.inst.id;
   state.updatesLoading = true;
   state.updatesError = null;
   paintUpdates();
   const btn = $('[data-act="check-updates"]');
   if (btn) btn.disabled = true;
   try {
-    state.updates = await api('updates?instance=' + encodeURIComponent(state.inst.id));
+    const updates = await api('updates?instance=' + encodeURIComponent(iid));
+    if (!state.inst || state.inst.id !== iid) return;
+    state.updates = updates;
     renderTabs();
   } catch (e) {
+    if (!state.inst || state.inst.id !== iid) return;
     state.updatesError = e.message;
   } finally {
-    state.updatesLoading = false;
-    const host = $('#upd-body');
-    if (host) paintUpdates(); else renderUpdates();
-    const b = $('[data-act="check-updates"]');
-    if (b) b.disabled = false;
-    const all = $('[data-act="update-all"]');
-    if (all) all.disabled = !state.updates || !state.updates.rows.some((r) => r.status === 'update');
+    if (state.inst && state.inst.id === iid) {
+      state.updatesLoading = false;
+      const host = $('#upd-body');
+      if (host) paintUpdates(); else renderUpdates();
+      const b = $('[data-act="check-updates"]');
+      if (b) b.disabled = false;
+      const all = $('[data-act="update-all"]');
+      if (all) all.disabled = !state.updates || !state.updates.rows.some((r) => r.status === 'update');
+    }
   }
 }
 
 async function doUpdate(projectId, versionId, file) {
+  if (state.busy) return toast('Another update is already running', 'warn');
+  const iid = state.inst.id;
+  state.busy = true;
+  let changed = false;
   try {
     toast(`Updating ${file}…`);
     const res = await api('install', { method: 'POST', body: {
-      instance: state.inst.id, source: 'modrinth', projectId, versionId, installDeps: true,
+      instance: iid, source: 'modrinth', projectId, versionId, installDeps: true,
     } });
     if (res.needsManual) { toast(res.message, 'warn', 7000); return; }
     toast(`Updated ${res.installed.map((i) => i.file).join(', ')}`);
-    state.updates = null;
+    if (res.replaced && res.replaced.length) toast(`Old copy moved to trash: ${res.replaced.join(', ')}`, 'warn', 6000);
+    if (state.inst && state.inst.id === iid) {
+      state.updates = null;
+      state.installed.loadedFor = null;
+      await refreshScan();
+      await refreshInstalled();
+      changed = true;
+    }
+  } catch (e) {
+    toast(e.message, 'error', 7000);
+  } finally {
+    state.busy = false;
+  }
+  // checkUpdates() refuses to run while another action is busy, so do it after.
+  if (changed && state.inst && state.inst.id === iid) await checkUpdates();
+}
+
+async function updateAll() {
+  if (!state.updates || state.busy) return;
+  const iid = state.inst.id;
+  const todo = state.updates.rows.filter((r) => r.status === 'update');
+  const skipped = state.updates.rows.filter((r) => r.status === 'duplicate').length;
+  if (!todo.length) return;
+  state.busy = true;
+  renderUpdates();
+  let ok = 0, fail = 0;
+  try {
+    for (const row of todo) {
+      try {
+        const res = await api('install', { method: 'POST', body: {
+          instance: iid, source: 'modrinth', projectId: row.projectId,
+          versionId: row.latest.id, installDeps: true,
+        } });
+        if (res.needsManual) fail++; else ok++;
+      } catch { fail++; }
+    }
+  } finally {
+    state.busy = false;
+  }
+  toast(`Updated ${ok} mod${ok === 1 ? '' : 's'}${fail ? `, ${fail} failed` : ''}${skipped ? ` · skipped ${skipped} duplicate cop${skipped === 1 ? 'y' : 'ies'}` : ''}`,
+    fail ? 'warn' : 'ok', 6000);
+  if (state.inst && state.inst.id === iid) {
     state.installed.loadedFor = null;
     await refreshScan();
     await refreshInstalled();
     await checkUpdates();
-  } catch (e) {
-    toast(e.message, 'error', 7000);
   }
-}
-
-async function updateAll() {
-  if (!state.updates) return;
-  const todo = state.updates.rows.filter((r) => r.status === 'update');
-  const skipped = state.updates.rows.filter((r) => r.status === 'duplicate').length;
-  if (!todo.length) return;
-  let ok = 0, fail = 0;
-  for (const row of todo) {
-    try {
-      const res = await api('install', { method: 'POST', body: {
-        instance: state.inst.id, source: 'modrinth', projectId: row.projectId,
-        versionId: row.latest.id, installDeps: true,
-      } });
-      if (res.needsManual) fail++; else ok++;
-    } catch { fail++; }
-  }
-  toast(`Updated ${ok} mod${ok === 1 ? '' : 's'}${fail ? `, ${fail} failed` : ''}${skipped ? ` · skipped ${skipped} duplicate cop${skipped === 1 ? 'y' : 'ies'}` : ''}`,
-    fail ? 'warn' : 'ok', 6000);
-  state.installed.loadedFor = null;
-  await refreshScan();
-  await refreshInstalled();
-  await checkUpdates();
 }
 
 /* ----------------------------------------------------------------- settings */
@@ -1570,19 +1624,25 @@ async function refreshInstalled(force = false) {
 
 async function refreshScan() {
   if (!state.inst) return;
+  const iid = state.inst.id;
   state.loadingScan = true;
   if (!state.scan) render();
   else renderHeader();
   try {
-    state.scan = await api('mods?instance=' + encodeURIComponent(state.inst.id));
+    const scan = await api('mods?instance=' + encodeURIComponent(iid));
+    if (!state.inst || state.inst.id !== iid) return;
+    state.scan = scan;
     state.scanError = null;
-    const found = state.instances.find((i) => i.id === state.inst.id);
-    if (found) found.modsCount = state.scan.counts.enabled;
+    const found = state.instances.find((i) => i.id === iid);
+    if (found) found.modsCount = scan.counts.enabled;
   } catch (e) {
+    if (!state.inst || state.inst.id !== iid) return;
     state.scanError = e.message;
   } finally {
-    state.loadingScan = false;
-    render();
+    if (state.inst && state.inst.id === iid) {
+      state.loadingScan = false;
+      render();
+    }
   }
 }
 
@@ -1593,11 +1653,18 @@ async function selectInstance(id) {
   state.detail = null;
   state.projectStack = [];
   state.scan = null;
+  state.scanError = null;
   state.q = '';
   state.filter = 'all';
   state.updates = null;
+  state.updatesLoading = false;
+  state.updatesError = null;
   state.discover.loaded = false;
+  state.discover.loading = false;
+  state.discover.seq += 1;
   state.describe.loaded = false;
+  state.describe.loading = false;
+  state.describe.seq += 1;
   state.tab = state.tab === 'settings' ? 'settings' : state.tab;
   state.installed = { map: {}, byVersion: {}, loadedFor: null, loading: false };
   render();
@@ -1656,9 +1723,10 @@ async function doModAction(action, files) {
     if (done.length) toast(`${action === 'delete' ? 'Moved to trash' : action === 'enable' ? 'Enabled' : 'Disabled'} ${done.length} file${done.length === 1 ? '' : 's'}`);
     await refreshScan();
     state.installed.loadedFor = null;
-    if (action === 'delete') await refreshInstalled();
-    if (action === 'disable' && done.length) {
-      maybeOfferDelete(done.map((r) => r.file).filter(Boolean));
+    await refreshInstalled();
+    if (action === 'disable') {
+      const disabled = done.filter((r) => !r.note).map((r) => r.file).filter(Boolean);
+      if (disabled.length) maybeOfferDelete(disabled);
     }
     state.updates = null;
     if (state.tab === 'updates') await checkUpdates();
@@ -1693,10 +1761,12 @@ document.addEventListener('click', (e) => {
   if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
   const link = e.target.closest && e.target.closest('a[href]');
   if (!link) return;
-  const target = projectFromHref(link.getAttribute('href'));
-  if (!target) return;
+  const href = link.getAttribute('href') || '';
+  if (!/^https?:\/\//i.test(href)) return;
   e.preventDefault();
-  pushProject(target.source, target.id, (link.textContent || '').trim());
+  const target = link.dataset.external === 'true' ? null : projectFromHref(href);
+  if (target) pushProject(target.source, target.id, (link.textContent || '').trim());
+  else openExternal(href);
 });
 
 document.addEventListener('click', async (e) => {
@@ -1749,15 +1819,16 @@ document.addEventListener('click', async (e) => {
       return;
     }
     case 'desc-search': return searchDescribe();
+    case 'desc-retry': return searchDescribe();
+    case 'disc-retry': return searchDiscover();
     case 'desc-source': {
       const d = state.describe;
-      if (d.loading) return;
       d.source = el.dataset.source;
       $$('#desc-source button').forEach((btn) => {
         btn.classList.toggle('active', btn.dataset.source === d.source);
       });
       paintDescribeNote();
-      if (d.loaded) searchDescribe();
+      if (d.q.trim() && (d.loaded || d.loading)) searchDescribe();
       return;
     }
     case 'desc-example': {
@@ -1869,7 +1940,9 @@ document.addEventListener('click', async (e) => {
       return;
     }
     case 'do-install': {
+      if (!state.inst) return toast('Select an instance first', 'warn');
       const deps = $('#install-deps') ? $('#install-deps').checked : true;
+      const label = el.innerHTML;
       el.disabled = true;
       el.innerHTML = '<span class="spinner"></span>';
       try {
@@ -1877,21 +1950,11 @@ document.addEventListener('click', async (e) => {
           instance: state.inst.id, source: el.dataset.source, projectId: el.dataset.project,
           versionId: el.dataset.version, installDeps: deps,
         } });
-        if (res.needsManual) {
-          toast(res.message, 'warn', 8000);
-          if (res.website) window.open(res.website, '_blank');
-        } else {
-          const names = res.installed.map((i) => i.file);
-          toast(`Installed ${names.slice(0, 3).join(', ')}${names.length > 3 ? ` +${names.length - 3} more` : ''}`);
-          if (res.errors && res.errors.length) toast(res.errors.join('; '), 'warn', 8000);
-        }
-        closeModal();
-        await scanAfterAction();
-        if (state.tab === 'discover' && $('#disc-results')) searchDiscover();
+        await finishInstall(res);
       } catch (err) {
         toast(err.message, 'error', 8000);
         el.disabled = false;
-        el.textContent = 'Install';
+        el.innerHTML = label;
       }
       return;
     }
@@ -1921,16 +1984,22 @@ document.addEventListener('click', async (e) => {
       try {
         await api('settings', { method: 'POST', body: { curseforgeKey: key } });
         state.hasCfKey = !!key;
+        state.discover.loaded = false;
+        state.describe.loaded = false;
         toast(key ? 'CurseForge key saved' : 'Key cleared');
         renderSettings();
       } catch (err) { toast(err.message, 'error'); }
       return;
     }
     case 'clear-key': {
-      await api('settings', { method: 'POST', body: { curseforgeKey: '' } });
-      state.hasCfKey = false;
-      toast('CurseForge key removed');
-      renderSettings();
+      try {
+        await api('settings', { method: 'POST', body: { curseforgeKey: '' } });
+        state.hasCfKey = false;
+        state.discover.loaded = false;
+        state.describe.loaded = false;
+        toast('CurseForge key removed');
+        renderSettings();
+      } catch (err) { toast(err.message, 'error'); }
       return;
     }
     case 'trash-restore': {
@@ -1983,10 +2052,21 @@ document.addEventListener('click', async (e) => {
         onOk: async () => {
           try {
             const res = await api('instance/remove', { method: 'POST', body: { id: iid } });
+            const removedCurrent = !!state.inst && state.inst.id === iid;
             state.instances = res.instances;
-            if (state.inst && state.inst.id === iid) state.inst = state.instances[0] || null;
+            if (removedCurrent) {
+              state.inst = state.instances[0] || null;
+              state.installed = { map: {}, byVersion: {}, loadedFor: null, loading: false };
+              if (state.inst) {
+                api('settings', { method: 'POST', body: { lastInstance: state.inst.id } }).catch(() => {});
+                localStorage.setItem('moddeck.inst', state.inst.id);
+              }
+            }
             render();
-            if (state.inst) await refreshScan();
+            if (state.inst) {
+              await refreshScan();
+              if (removedCurrent) await refreshInstalled(true);
+            }
           } catch (err) { toast(err.message, 'error'); }
         },
       });
