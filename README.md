@@ -12,6 +12,8 @@ without uploading your setup anywhere.
 - **Honest health checks:** real metadata, not filenames — duplicates, missing dependencies,
   loader/version mismatches, known-bad pairs.
 - **Store-style project pages:** descriptions, galleries, versions and one-click installs.
+- **Real progress, not a spinner:** batch updates show which mod is downloading and how many
+  bytes are left, with a bar that only moves when data actually arrives.
 - **Describe search:** don't know the mod's name? Say what it should *do* and ModDeck ranks the
   best matches instead of forwarding a sentence to a keyword index.
 - **Mod links stay inside:** clicking a Modrinth or CurseForge mod link opens its ModDeck page;

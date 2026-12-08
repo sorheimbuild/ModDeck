@@ -33,7 +33,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 APP_NAME = "ModDeck"
-APP_VERSION = "1.3.1"
+APP_VERSION = "1.4.0"
 RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 BASE_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 WEB_DIR = RESOURCE_DIR / "web"
@@ -2359,7 +2359,20 @@ def _download(url: str, filename: str, mods_dir: Path, inst: dict, expect_sha1: 
     try:
         req = urllib.request.Request(url, headers={"User-Agent": UA})
         with urllib.request.urlopen(req, timeout=120) as resp, open(tmp, "wb") as f:
-            shutil.copyfileobj(resp, f)
+            try:
+                total = int(resp.headers.get("Content-Length") or 0)
+            except (TypeError, ValueError):
+                total = 0
+            _progress_file(filename, total)
+            done = 0
+            while True:
+                chunk = resp.read(64 * 1024)
+                if not chunk:
+                    break
+                f.write(chunk)
+                done += len(chunk)
+                _progress_bytes(done)
+        _progress_update(_active_job(), state="verifying", message="Verifying download…")
         actual = sha1_file(tmp)
         if expect_sha1 and actual.lower() != expect_sha1.lower():
             raise ApiError(502, "Downloaded file failed its SHA-1 check - try again or pick another version.")
@@ -2367,9 +2380,11 @@ def _download(url: str, filename: str, mods_dir: Path, inst: dict, expect_sha1: 
         if target.exists():
             if sha1_file(target) == actual:
                 tmp.unlink(missing_ok=True)
+                _progress_file_done()
                 return {"file": filename, "sha1": actual, "size": target.stat().st_size, "skipped": True}
             trash_move(target, inst)
         os.replace(tmp, target)
+        _progress_file_done()
         return {"file": filename, "sha1": actual, "size": target.stat().st_size}
     except Exception:
         tmp.unlink(missing_ok=True)
@@ -2552,14 +2567,135 @@ def _cf_install_deps(inst: dict, file_data: dict, out: dict, depth: int, seen: s
             out["errors"].append(f"Dependency {dep_id}: {e}")
 
 
+# --------------------------------------------------------------------- progress
+
+_PROGRESS: dict[str, dict] = {}
+_PROGRESS_LOCK = threading.Lock()
+_ACTIVE_JOB = threading.local()
+_PROGRESS_KEEP = 180
+
+
+def _job_id(value) -> str:
+    text = str(value or "")
+    return text if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", text) else ""
+
+
+def _progress_start(job_id: str) -> None:
+    if not job_id:
+        return
+    now = time.time()
+    with _PROGRESS_LOCK:
+        for key, job in list(_PROGRESS.items()):
+            if now - float(job.get("updatedAt") or 0) > _PROGRESS_KEEP:
+                _PROGRESS.pop(key, None)
+        _PROGRESS[job_id] = {
+            "jobId": job_id,
+            "state": "starting",
+            "file": "",
+            "filesDone": 0,
+            "bytes": 0,
+            "totalBytes": 0,
+            "message": "Preparing download…",
+            "startedAt": now,
+            "updatedAt": now,
+        }
+
+
+def _progress_update(job_id: str, **fields) -> None:
+    if not job_id:
+        return
+    with _PROGRESS_LOCK:
+        job = _PROGRESS.get(job_id)
+        if job is None:
+            return
+        job.update(fields)
+        job["updatedAt"] = time.time()
+
+
+def _progress_finish(job_id: str) -> None:
+    if not job_id:
+        return
+    with _PROGRESS_LOCK:
+        job = _PROGRESS.get(job_id)
+        if job is None:
+            return
+        job.update({"state": "done", "message": "Done"})
+        job["updatedAt"] = time.time()
+
+
+def _active_job() -> str:
+    return getattr(_ACTIVE_JOB, "id", "")
+
+
+def _progress_file(filename: str, size: int) -> None:
+    job_id = _active_job()
+    if not job_id:
+        return
+    with _PROGRESS_LOCK:
+        job = _PROGRESS.get(job_id)
+        if job is None:
+            return
+        job.update({
+            "state": "downloading",
+            "file": filename,
+            "bytes": 0,
+            "totalBytes": max(0, int(size or 0)),
+            "message": f"Downloading {filename}",
+        })
+        job["updatedAt"] = time.time()
+
+
+def _progress_bytes(done: int) -> None:
+    job_id = _active_job()
+    if not job_id:
+        return
+    with _PROGRESS_LOCK:
+        job = _PROGRESS.get(job_id)
+        if job is None:
+            return
+        job["bytes"] = int(done)
+        job["updatedAt"] = time.time()
+
+
+def _progress_file_done() -> None:
+    job_id = _active_job()
+    if not job_id:
+        return
+    with _PROGRESS_LOCK:
+        job = _PROGRESS.get(job_id)
+        if job is None:
+            return
+        job["filesDone"] = int(job.get("filesDone") or 0) + 1
+        job["updatedAt"] = time.time()
+
+
+def api_progress(q):
+    job_id = _job_id(q.get("job"))
+    if not job_id:
+        raise ApiError(400, "Missing job id")
+    with _PROGRESS_LOCK:
+        job = _PROGRESS.get(job_id)
+        snapshot = dict(job) if job else None
+    return {"job": snapshot}
+
+
 _INSTALL_LOCK = threading.Lock()
 
 
 def api_install(payload):
     # Two clicks (or an update-all racing a manual install) must not write the
     # same .part file or interleave install records.
-    with _INSTALL_LOCK:
-        return _install_locked(payload)
+    job_id = _job_id(payload.get("jobId"))
+    if job_id:
+        _progress_start(job_id)
+    _ACTIVE_JOB.id = job_id
+    try:
+        with _INSTALL_LOCK:
+            return _install_locked(payload)
+    finally:
+        _ACTIVE_JOB.id = ""
+        if job_id:
+            _progress_finish(job_id)
 
 
 def _install_locked(payload):
@@ -2572,6 +2708,7 @@ def _install_locked(payload):
     project_id = str(payload.get("projectId") or "")
     version_id = payload.get("versionId")
     install_deps = bool(payload.get("installDeps", True))
+    _progress_update(_active_job(), state="working", message="Finding a compatible version…")
 
     if source == "curseforge":
         if version_id:
@@ -2961,6 +3098,7 @@ ROUTES_GET = {
     "tags": api_tags,
     "link": api_project_link,
     "trash": api_trash,
+    "progress": api_progress,
 }
 ROUTES_POST = {
     "mods/action": api_mods_action,

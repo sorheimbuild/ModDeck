@@ -62,6 +62,7 @@ const state = {
   updatesError: null,
   hasCfKey: false,
   busy: false,
+  progress: null,
   detail: null,
   trash: null,
   askDeleteOnDisable: true,
@@ -121,6 +122,102 @@ function toast(message, kind = 'ok', ms = 3600) {
   $('#toasts').appendChild(el);
   setTimeout(() => { el.style.opacity = '0'; el.style.transition = 'opacity .2s'; }, ms - 250);
   setTimeout(() => el.remove(), ms);
+}
+
+/* --------------------------------------------------------------- progress */
+
+const fmtBytes = (n) => {
+  const value = Number(n) || 0;
+  if (value < 1024) return `${Math.round(value)} B`;
+  const units = ['KB', 'MB', 'GB'];
+  let v = value / 1024;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return `${v >= 10 ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
+};
+
+function progressStart(title, total = 0) {
+  state.progress = {
+    jobId: 'j' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8),
+    title, total, index: 0, file: '', bytes: 0, totalBytes: 0,
+    filesDone: 0, state: 'starting', message: 'Preparing…',
+  };
+  renderProgress();
+  return state.progress.jobId;
+}
+
+function progressSet(partial) {
+  if (!state.progress) return;
+  Object.assign(state.progress, partial);
+  renderProgress();
+}
+
+function progressStop() {
+  state.progress = null;
+  renderProgress();
+}
+
+function renderProgress() {
+  const p = state.progress;
+  const host = $('#progress-card');
+  if (!p) {
+    if (host) host.remove();
+    const toasts = $('#toasts');
+    if (toasts) toasts.style.bottom = '';
+    return;
+  }
+  let card = host;
+  if (!card) {
+    card = document.createElement('div');
+    card.id = 'progress-card';
+    card.className = 'progress-card';
+    card.setAttribute('role', 'status');
+    card.setAttribute('aria-live', 'polite');
+    document.body.appendChild(card);
+    const toasts = $('#toasts');
+    if (toasts) toasts.style.bottom = '132px';
+  }
+  const fileFrac = p.totalBytes > 0 ? Math.min(1, p.bytes / p.totalBytes) : 0;
+  const overall = p.total > 0 ? Math.min(1, (p.index + fileFrac) / p.total) : null;
+  const frac = overall == null ? fileFrac : overall;
+  const known = overall != null || p.totalBytes > 0;
+  const pct = Math.round(frac * 100);
+  const size = p.totalBytes > 0
+    ? `${fmtBytes(p.bytes)} / ${fmtBytes(p.totalBytes)}`
+    : (p.bytes ? fmtBytes(p.bytes) : '');
+  const sub = p.file ? `${p.file}${size ? ' · ' + size : ''}` : (p.message || 'Working…');
+  const count = p.total > 0 ? `${Math.min(p.index + 1, p.total)} of ${p.total}` : `${pct}%`;
+  card.innerHTML = `
+    <div class="progress-head">
+      <span class="progress-title">${esc(p.title)}</span>
+      <span class="progress-count">${esc(count)}</span>
+    </div>
+    <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}">
+      <div class="progress-fill${known ? '' : ' indeterminate'}" style="width:${known ? pct : 35}%"></div>
+    </div>
+    <div class="progress-sub">${esc(sub)}</div>`;
+}
+
+async function watchProgress(jobId) {
+  while (state.progress && state.progress.jobId === jobId) {
+    try {
+      const data = await api('progress?job=' + encodeURIComponent(jobId));
+      if (!state.progress || state.progress.jobId !== jobId) return;
+      const job = data.job;
+      if (job) {
+        progressSet({
+          file: job.file || '',
+          bytes: job.bytes || 0,
+          totalBytes: job.totalBytes || 0,
+          filesDone: job.filesDone || 0,
+          state: job.state || 'working',
+          message: job.message || '',
+        });
+      }
+    } catch { /* a dropped poll is harmless */ }
+    if (!state.progress || state.progress.jobId !== jobId) return;
+    await new Promise((resolve) => setTimeout(resolve, 350));
+  }
 }
 
 const fmtNum = (n) => {
@@ -1404,10 +1501,11 @@ async function doUpdate(projectId, versionId, file) {
   const iid = state.inst.id;
   state.busy = true;
   let changed = false;
+  const jobId = progressStart(`Updating ${file}`);
+  watchProgress(jobId);
   try {
-    toast(`Updating ${file}…`);
     const res = await api('install', { method: 'POST', body: {
-      instance: iid, source: 'modrinth', projectId, versionId, installDeps: true,
+      instance: iid, source: 'modrinth', projectId, versionId, installDeps: true, jobId,
     } });
     if (res.needsManual) { toast(res.message, 'warn', 7000); return; }
     toast(`Updated ${res.installed.map((i) => i.file).join(', ')}`);
@@ -1423,6 +1521,7 @@ async function doUpdate(projectId, versionId, file) {
     toast(e.message, 'error', 7000);
   } finally {
     state.busy = false;
+    progressStop();
   }
   // checkUpdates() refuses to run while another action is busy, so do it after.
   if (changed && state.inst && state.inst.id === iid) await checkUpdates();
@@ -1437,18 +1536,24 @@ async function updateAll() {
   state.busy = true;
   renderUpdates();
   let ok = 0, fail = 0;
+  const jobId = progressStart(`Updating ${todo.length} mod${todo.length === 1 ? '' : 's'}`, todo.length);
+  watchProgress(jobId);
   try {
-    for (const row of todo) {
+    for (let i = 0; i < todo.length; i++) {
+      const row = todo[i];
+      progressSet({ index: i, file: row.title || row.file, bytes: 0, totalBytes: 0,
+        message: `Updating ${row.title || row.file}` });
       try {
         const res = await api('install', { method: 'POST', body: {
           instance: iid, source: 'modrinth', projectId: row.projectId,
-          versionId: row.latest.id, installDeps: true,
+          versionId: row.latest.id, installDeps: true, jobId,
         } });
         if (res.needsManual) fail++; else ok++;
       } catch { fail++; }
     }
   } finally {
     state.busy = false;
+    progressStop();
   }
   toast(`Updated ${ok} mod${ok === 1 ? '' : 's'}${fail ? `, ${fail} failed` : ''}${skipped ? ` · skipped ${skipped} duplicate cop${skipped === 1 ? 'y' : 'ies'}` : ''}`,
     fail ? 'warn' : 'ok', 6000);
@@ -1945,14 +2050,20 @@ document.addEventListener('click', async (e) => {
       const label = el.innerHTML;
       el.disabled = true;
       el.innerHTML = '<span class="spinner"></span>';
+      const title = state.detail && state.detail.data && state.detail.data.title;
+      const jobId = progressStart(title ? `Installing ${title}` : 'Installing mod');
+      watchProgress(jobId);
       try {
         const res = await api('install', { method: 'POST', body: {
           instance: state.inst.id, source: el.dataset.source, projectId: el.dataset.project,
-          versionId: el.dataset.version, installDeps: deps,
+          versionId: el.dataset.version, installDeps: deps, jobId,
         } });
+        progressStop();
         await finishInstall(res);
       } catch (err) {
         toast(err.message, 'error', 8000);
+      } finally {
+        progressStop();
         el.disabled = false;
         el.innerHTML = label;
       }
